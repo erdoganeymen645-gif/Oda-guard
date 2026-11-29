@@ -16,34 +16,29 @@ def fail(msg):
 p = root / "app" / "build.gradle.kts"
 s = p.read_text()
 s2 = s.replace("minSdk = flutter.minSdkVersion", "minSdk = 23")
-if s2 == s:
-    fail("app/build.gradle.kts içinde minSdk satırı bulunamadı")
+if s2 == s or "minSdk = 23" not in s2:
+    fail("app/build.gradle.kts beklenen biçimde değil")
 p.write_text(s2)
 
-# 2) Manifest: izinler, düz HTTP (yerel Wi-Fi), konuşma servisleri
+# 2) Manifest: izinler + konuşma servisleri
 p = root / "app" / "src" / "main" / "AndroidManifest.xml"
 s = p.read_text()
 perms = "".join(
     f'    <uses-permission android:name="android.permission.{n}"/>\n'
-    for n in ["CAMERA", "RECORD_AUDIO", "INTERNET", "USE_BIOMETRIC", "WAKE_LOCK"]
+    for n in ["CAMERA", "RECORD_AUDIO", "INTERNET", "USE_BIOMETRIC",
+              "POST_NOTIFICATIONS", "WAKE_LOCK"]
 )
 s, n = re.subn(r"(<manifest[^>]*>)", r"\1\n" + perms, s, count=1)
 if n != 1:
     fail("AndroidManifest.xml'de <manifest> bulunamadı")
-if "<application" not in s:
-    fail("AndroidManifest.xml'de <application> bulunamadı")
-s = s.replace(
-    "<application", '<application\n        android:usesCleartextTraffic="true"', 1
+queries = (
+    "<queries>\n"
+    '        <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>\n'
+    '        <intent><action android:name="android.speech.RecognitionService"/></intent>'
 )
 if "<queries>" not in s:
     fail("AndroidManifest.xml'de <queries> bulunamadı")
-s = s.replace(
-    "<queries>",
-    "<queries>\n"
-    '        <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>\n'
-    '        <intent><action android:name="android.speech.RecognitionService"/></intent>',
-    1,
-)
+s = s.replace("<queries>", queries, 1)
 p.write_text(s)
 
 # 3) MainActivity: biyometrik kilit için FlutterFragmentActivity

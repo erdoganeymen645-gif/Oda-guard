@@ -24,7 +24,7 @@ jobs:
         run: python3 tools/setup_android.py
       - run: flutter pub get
       - name: APK derle
-        run: flutter build apk --release --dart-define=YT_API_KEY=${{ secrets.YT_API_KEY }} --dart-define=GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+        run: flutter build apk --release --dart-define=YT_API_KEY=${{ secrets.YT_API_KEY }}
       - name: Release olarak yükle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

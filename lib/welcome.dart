@@ -81,9 +81,6 @@ class Welcome {
     return best;
   }
 
-  /// Çocuğu dinler (sohbet için).
-  Future<String> hear({int seconds = 7}) => _listen(seconds: seconds);
-
   Future<ChildRecord> run({Future<void> Function()? snap}) async {
     await say('Merhaba! Adın ne?');
     final name = (await _listen()).trim();

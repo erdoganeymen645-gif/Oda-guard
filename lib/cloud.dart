@@ -6,142 +6,170 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:image/image.dart' as img;
 
-const kPort = 8765;
+/// JSON'u sadece ASCII karakterlerle yazar (HTTP başlığında güvenle gider).
+String _asciiJson(Object o) {
+  final s = jsonEncode(o);
+  final b = StringBuffer();
+  for (final u in s.codeUnits) {
+    if (u < 127) {
+      b.writeCharCode(u);
+    } else {
+      b.write('\\u${u.toRadixString(16).padLeft(4, '0')}');
+    }
+  }
+  return b.toString();
+}
 
-/// KAMERA TELEFONU: küçük bir web sunucusu çalıştırır.
-/// Panel telefonu aynı Wi-Fi üzerinden ona bağlanır. Oda kodu ortak şifredir.
+int _nowSec() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+/// ntfy.sh konusunu canlı dinler (kopunca kendini yeniden bağlar).
+class NtfyStream {
+  final String topic;
+  final void Function(Map<String, dynamic> m) onMessage;
+  int _since;
+  bool _stop = false;
+  http.Client? _client;
+  final _seen = <String>{};
+
+  NtfyStream(this.topic, this.onMessage, {required int sinceSec})
+      : _since = sinceSec;
+
+  void start() {
+    _run();
+  }
+
+  void stop() {
+    _stop = true;
+    _client?.close();
+  }
+
+  Future<void> _run() async {
+    while (!_stop) {
+      final c = http.Client();
+      _client = c;
+      try {
+        final req = http.Request(
+            'GET', Uri.https('ntfy.sh', '/$topic/json', {'since': '$_since'}));
+        final res = await c.send(req);
+        if (res.statusCode == 200) {
+          final lines = res.stream
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())
+              .timeout(const Duration(seconds: 120));
+          await for (final line in lines) {
+            if (_stop) break;
+            if (line.trim().isEmpty) continue;
+            final m = jsonDecode(line);
+            if (m is! Map<String, dynamic>) continue;
+            if (m['event'] != 'message') continue;
+            final id = m['id'] as String? ?? '';
+            if (!_seen.add(id)) continue;
+            final t = m['time'];
+            if (t is int && t > _since) _since = t;
+            onMessage(m);
+          }
+        }
+      } catch (_) {
+        // bağlantı koptu, aşağıda yeniden denenir
+      } finally {
+        c.close();
+      }
+      if (!_stop) await Future.delayed(const Duration(seconds: 3));
+    }
+  }
+}
+
+/// İki telefon aynı "oda kodu" ile ücretsiz ntfy.sh üzerinden konuşur:
+/// <konu>      -> insan okuyabilir bildirimler (ntfy uygulamasına düşer)
+/// <konu>-ev   -> kamera telefonundan panele olaylar (fotoğraf ekli olabilir)
+/// <konu>-cmd  -> panelden kamera telefonuna komutlar
+/// <konu>-live -> canlı kare
 class Cloud {
   final String room;
   Cloud(this.room);
 
-  HttpServer? _server;
-  final List<Map<String, dynamic>> _events = [];
-  int _nextId = 1;
-  String? _live;
-  final _cmds = StreamController<(String, String)>.broadcast();
+  /// Panel telefonunda ntfy uygulamasında bu konuya abone olunur.
+  String get ntfyTopic =>
+      'odaguard-${room.toLowerCase().replaceAll(RegExp(r'[^a-z0-9_-]'), '')}';
 
-  /// Telefonun Wi-Fi IP adresi (panele bunu yazacaksın).
-  static Future<String?> localIp() async {
-    final ifaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
-    ifaces.sort((a, b) => (b.name.startsWith('wlan') ? 1 : 0)
-        .compareTo(a.name.startsWith('wlan') ? 1 : 0));
-    for (final i in ifaces) {
-      for (final a in i.addresses) {
-        if (!a.isLoopback) return a.address;
-      }
-    }
-    return null;
+  /// Telefona bildirim gönderir (uygulama kapalıyken de gelir).
+  Future<void> notify(String text) async {
+    try {
+      await http.post(
+        Uri.https('ntfy.sh', '/$ntfyTopic'),
+        headers: {'Title': 'Oda Guard', 'Priority': 'high', 'Tags': 'rotating_light'},
+        body: text,
+      );
+    } catch (_) {}
   }
 
-  /// Fotoğrafı küçültüp base64 yapar.
-  static String? compressJpg(Uint8List bytes,
+  /// Fotoğrafı küçültüp JPEG bayt dizisi yapar.
+  static Uint8List? compressJpg(Uint8List bytes,
       {int width = 640, int quality = 60}) {
     final d = img.decodeJpg(bytes);
     if (d == null) return null;
     final r = img.copyResize(d, width: width);
-    return base64Encode(img.encodeJpg(r, quality: quality));
+    return img.encodeJpg(r, quality: quality);
   }
 
-  void _add(String type, String text, String? photo) {
-    _events.add({
-      'id': _nextId++,
-      'type': type,
-      'text': text,
-      'photo': photo,
-      'ts': DateTime.now().millisecondsSinceEpoch,
-    });
-    if (_events.length > 100) _events.removeAt(0);
+  static Map<String, dynamic>? decodeMeta(Map<String, dynamic> m) {
+    try {
+      final d = jsonDecode(m['message'] as String);
+      return d is Map<String, dynamic> ? d : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _publish(String suffix, Map<String, dynamic> meta,
+      {Uint8List? photo}) async {
+    final uri = Uri.https('ntfy.sh', '/$ntfyTopic$suffix');
+    final msg = _asciiJson(meta);
+    try {
+      if (photo == null) {
+        await http.post(uri, body: msg);
+      } else {
+        await http.put(uri,
+            headers: {'X-Message': msg, 'Filename': 'kare.jpg'}, body: photo);
+      }
+    } catch (_) {}
   }
 
   Future<void> sendEvent(String type, String text, {String? photoPath}) async {
-    String? photo;
+    Uint8List? photo;
     if (photoPath != null) {
       photo = compressJpg(await File(photoPath).readAsBytes());
     }
-    _add(type, text, photo);
+    await _publish('-ev', {'t': type, 'x': text}, photo: photo);
   }
 
-  Future<void> sendEventB64(String type, String text, String photoB64) async =>
-      _add(type, text, photoB64);
+  Future<void> sendEventB64(String type, String text, String photoB64) =>
+      _publish('-ev', {'t': type, 'x': text}, photo: base64Decode(photoB64));
 
-  Future<void> setLiveFrame(String base64Jpg) async => _live = base64Jpg;
+  Future<void> sendCommand(String type, {String text = ''}) =>
+      _publish('-cmd', {'t': type, 'x': text});
 
-  /// Sunucuyu başlatır, panelden gelen komutları [onCommand]'a verir.
-  StreamSubscription listenCommands(
+  Future<void> setLiveFrame(String base64Jpg) =>
+      _publish('-live', {'t': 'live'}, photo: base64Decode(base64Jpg));
+
+  /// Panel: olayları dinler (son ~12 saatlik geçmiş dahil).
+  NtfyStream listenEvents(void Function(Map<String, dynamic> m) on,
+      {required int sinceSec}) {
+    return NtfyStream('$ntfyTopic-ev', on, sinceSec: sinceSec)..start();
+  }
+
+  /// Panel: canlı kareleri dinler.
+  NtfyStream listenLive(void Function(Map<String, dynamic> m) on) {
+    return NtfyStream('$ntfyTopic-live', on, sinceSec: _nowSec())..start();
+  }
+
+  /// Kamera telefonu komutları dinler. Eski komutlar atlanır.
+  NtfyStream listenCommands(
       void Function(String type, String text) onCommand) {
-    _start();
-    return _cmds.stream.listen((c) => onCommand(c.$1, c.$2));
-  }
-
-  Future<void> _start() async {
-    if (_server != null) return;
-    _server = await HttpServer.bind(InternetAddress.anyIPv4, kPort);
-    _server!.listen((req) async {
-      try {
-        if (req.headers.value('x-room') != room) {
-          req.response.statusCode = 403;
-        } else {
-          req.response.headers.contentType = ContentType.json;
-          final path = req.uri.path;
-          if (path == '/events') {
-            final since =
-                int.tryParse(req.uri.queryParameters['since'] ?? '0') ?? 0;
-            final list =
-                _events.where((e) => (e['id'] as int) > since).toList();
-            req.response.write(jsonEncode(list.reversed.toList()));
-          } else if (path == '/live') {
-            req.response.write(jsonEncode({'frame': _live}));
-          } else if (path == '/command' && req.method == 'POST') {
-            final body = jsonDecode(await utf8.decoder.bind(req).join());
-            _cmds.add((body['type'] as String, (body['text'] ?? '') as String));
-            req.response.write('{"ok":true}');
-          } else {
-            req.response.statusCode = 404;
-          }
-        }
-      } catch (_) {
-        req.response.statusCode = 500;
-      }
-      await req.response.close();
-    });
-  }
-
-  Future<void> stop() async {
-    await _server?.close(force: true);
-    _server = null;
-  }
-}
-
-/// PANEL TELEFONU: kamera telefonuna bağlanır.
-class PanelClient {
-  final String host;
-  final String room;
-  PanelClient(this.host, this.room);
-
-  Uri _u(String path, [Map<String, String>? q]) =>
-      Uri.http('$host:$kPort', path, q);
-  Map<String, String> get _h => {'x-room': room};
-  static const _t = Duration(seconds: 5);
-
-  /// [since]'den yeni olaylar (en yeni başta).
-  Future<List<Map<String, dynamic>>> events(int since) async {
-    final r =
-        await http.get(_u('/events', {'since': '$since'}), headers: _h).timeout(_t);
-    if (r.statusCode != 200) throw Exception('HTTP ${r.statusCode}');
-    return (jsonDecode(r.body) as List).cast<Map<String, dynamic>>();
-  }
-
-  Future<String?> live() async {
-    final r = await http.get(_u('/live'), headers: _h).timeout(_t);
-    if (r.statusCode != 200) return null;
-    return jsonDecode(r.body)['frame'] as String?;
-  }
-
-  Future<void> sendCommand(String type, {String text = ''}) async {
-    await http
-        .post(_u('/command'),
-            headers: {..._h, 'content-type': 'application/json'},
-            body: jsonEncode({'type': type, 'text': text}))
-        .timeout(_t);
+    return NtfyStream('$ntfyTopic-cmd', (m) {
+      final d = decodeMeta(m);
+      if (d != null) onCommand('${d['t'] ?? ''}', '${d['x'] ?? ''}');
+    }, sinceSec: _nowSec())
+      ..start();
   }
 }
