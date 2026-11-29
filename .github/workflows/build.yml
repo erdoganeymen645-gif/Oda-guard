@@ -1,0 +1,35 @@
+name: Build APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Android klasörünü üret
+        run: |
+          flutter create --platforms=android --org com.odaguard --project-name oda_guard .
+          git checkout -- lib pubspec.yaml || true
+      - name: Android ayarlarını yama
+        run: python3 tools/setup_android.py
+      - run: flutter pub get
+      - name: APK derle
+        run: flutter build apk --release --dart-define=YT_API_KEY=${{ secrets.YT_API_KEY }}
+      - name: Release olarak yükle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "build-${{ github.run_number }}" \
+            build/app/outputs/flutter-apk/app-release.apk \
+            --title "Oda Guard build ${{ github.run_number }}" \
+            --notes "Otomatik derleme"
