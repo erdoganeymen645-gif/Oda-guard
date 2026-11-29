@@ -43,7 +43,14 @@ class Welcome {
     _ready = await _stt.initialize();
   }
 
-  Future<void> say(String text) => _tts.speak(text);
+  // Konuşmalar sıraya girer, üst üste binmez
+  Future<void> _chain = Future<void>.value();
+  Future<void> say(String text) {
+    _chain = _chain.then<void>((_) async {
+      await _tts.speak(text);
+    }).catchError((_) {});
+    return _chain;
+  }
 
   Future<String> _listen({int seconds = 6}) async {
     if (!_ready) return '';

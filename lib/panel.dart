@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:speech_to_text/speech_to_text.dart';
 
 import 'cloud.dart';
@@ -28,8 +30,14 @@ class _PanelScreenState extends State<PanelScreen> {
   final int _startSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
   NtfyStream? _evSub;
   NtfyStream? _liveSub;
+  Timer? _tick;
   final List<_Ev> _events = [];
-  String? _liveUrl;
+  DateTime? _lastBeat; // kamera telefonundan son "buradayım" sinyali
+  String? _liveUrl; // internetten gelen yavaş kare
+  String? _lanUrl; // kamera telefonunun yerel ağ adresi
+  Uint8List? _lanBytes; // yerel ağdan gelen akıcı kare
+  DateTime? _lanAt;
+  bool _polling = false;
   bool _live = false;
   final _stt = SpeechToText();
   bool _sttReady = false;
@@ -38,15 +46,20 @@ class _PanelScreenState extends State<PanelScreen> {
   @override
   void initState() {
     super.initState();
-    // Son ~12 saatin geçmişini yükler, sonra yeni olayları canlı dinler
-    _evSub = _cloud.listenEvents(_onEvent, sinceSec: _startSec - 12 * 3600);
+    // Son ~3 saatin geçmişini yükler, sonra yeni olayları canlı dinler
+    _evSub = _cloud.listenEvents(_onEvent, sinceSec: _startSec - 3 * 3600);
+    _tick = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
     if (_live) _cloud.sendCommand('live_off');
+    _live = false;
     _evSub?.stop();
     _liveSub?.stop();
+    _tick?.cancel();
     _stt.stop();
     _text.dispose();
     super.dispose();
@@ -55,14 +68,24 @@ class _PanelScreenState extends State<PanelScreen> {
   void _onEvent(Map<String, dynamic> m) {
     final meta = Cloud.decodeMeta(m);
     if (meta == null) return;
+    final type = '${meta['t'] ?? ''}';
+    final text = '${meta['x'] ?? ''}';
     final t = (m['time'] is int) ? m['time'] as int : 0;
+    final when = DateTime.fromMillisecondsSinceEpoch(t * 1000);
+    if (type == 'nabiz') {
+      if (mounted) setState(() => _lastBeat = when);
+      return;
+    }
+    if (type == 'ip') {
+      _lanUrl = text;
+      if (_live) _pollLan();
+      return;
+    }
     final att = m['attachment'];
     final photo = att is Map ? att['url'] as String? : null;
-    final ev = _Ev('${meta['t'] ?? ''}', '${meta['x'] ?? ''}',
-        DateTime.fromMillisecondsSinceEpoch(t * 1000), photo);
     if (!mounted) return;
     setState(() {
-      _events.add(ev);
+      _events.add(_Ev(type, text, when, photo));
       _events.sort((a, b) => b.ts.compareTo(a.ts));
       if (_events.length > 100) _events.removeRange(100, _events.length);
     });
@@ -73,19 +96,72 @@ class _PanelScreenState extends State<PanelScreen> {
     }
   }
 
+  void _cmd(String type, {String text = '', String? label}) {
+    unawaited(_cloud.sendCommand(type, text: text));
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          duration: const Duration(milliseconds: 900),
+          content: Text('${label ?? type} gönderildi')));
+  }
+
   void _toggleLive() {
     setState(() => _live = !_live);
-    _cloud.sendCommand(_live ? 'live_on' : 'live_off');
+    _cmd(_live ? 'live_on' : 'live_off', label: _live ? 'Canlı izle' : 'Canlı kapat');
     if (_live) {
       _liveSub = _cloud.listenLive((m) {
         final att = m['attachment'];
         final u = att is Map ? att['url'] as String? : null;
         if (u != null && mounted) setState(() => _liveUrl = u);
       });
+      _pollLan();
     } else {
       _liveSub?.stop();
       _liveSub = null;
-      setState(() => _liveUrl = null);
+      setState(() {
+        _liveUrl = null;
+        _lanBytes = null;
+      });
+    }
+  }
+
+  // Aynı Wi-Fi'deyken kamera telefonundan akıcı kare çeker
+  Future<void> _pollLan() async {
+    if (_polling) return;
+    _polling = true;
+    final client = http.Client();
+    var fails = 0;
+    try {
+      while (_live && mounted) {
+        final url = _lanUrl;
+        if (url == null) {
+          await Future.delayed(const Duration(seconds: 1));
+          continue;
+        }
+        try {
+          final r = await client
+              .get(Uri.parse('$url/frame'))
+              .timeout(const Duration(seconds: 2));
+          if (r.statusCode == 200 && r.bodyBytes.isNotEmpty) {
+            fails = 0;
+            if (mounted) {
+              setState(() {
+                _lanBytes = r.bodyBytes;
+                _lanAt = DateTime.now();
+              });
+            }
+          } else {
+            await Future.delayed(const Duration(milliseconds: 300));
+          }
+        } catch (_) {
+          fails++;
+          await Future.delayed(Duration(milliseconds: fails > 3 ? 2000 : 300));
+        }
+        await Future.delayed(const Duration(milliseconds: 60));
+      }
+    } finally {
+      client.close();
+      _polling = false;
     }
   }
 
@@ -127,7 +203,7 @@ class _PanelScreenState extends State<PanelScreen> {
   void _say() {
     final t = _text.text.trim();
     if (t.isEmpty) return;
-    _cloud.sendCommand('say', text: t);
+    _cmd('say', text: t, label: 'Mesaj');
     _text.clear();
   }
 
@@ -136,129 +212,88 @@ class _PanelScreenState extends State<PanelScreen> {
     final hours = <int, int>{};
     for (final e in _events) {
       byType[e.type] = (byType[e.type] ?? 0) + 1;
-      if (e.type == 'hareket') {
+      if (e.type == 'hareket' || e.type == 'karşılama') {
         hours[e.ts.hour] = (hours[e.ts.hour] ?? 0) + 1;
       }
     }
     final lines = byType.entries.map((e) => '${e.key}: ${e.value}').join('\n');
     final peak = hours.isEmpty
         ? ''
-        : '\nEn yoğun hareket saati: '
+        : '\nEn yoğun saat: '
             '${hours.entries.reduce((a, b) => a.value >= b.value ? a : b).key}:00';
     showDialog(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('Son olaylar (en fazla 12 saat)'),
+        title: const Text('Son olaylar (en fazla 3 saat)'),
         content: Text(lines.isEmpty ? 'Olay yok' : '$lines$peak'),
       ),
     );
   }
 
-  Widget _thumb(String url) => Image.network(url,
-      width: 56,
-      height: 56,
-      fit: BoxFit.cover,
-      errorBuilder: (_, __, ___) => const Icon(Icons.image_not_supported));
+  Widget _look(IconData icon, String label) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon),
+          Text(label, style: const TextStyle(fontSize: 11)),
+        ]),
+      );
+
+  Widget _tool(IconData icon, String label, VoidCallback onTap) =>
+      InkWell(onTap: onTap, child: _look(icon, label));
+
+  Widget _liveBox() {
+    final fresh = _lanBytes != null &&
+        _lanAt != null &&
+        DateTime.now().difference(_lanAt!).inSeconds < 3;
+    Widget child;
+    String tag;
+    if (fresh) {
+      child = Image.memory(_lanBytes!, gaplessPlayback: true, fit: BoxFit.contain);
+      tag = 'Yerel ağ (akıcı)';
+    } else if (_liveUrl != null) {
+      child = Image.network(_liveUrl!, gaplessPlayback: true, fit: BoxFit.contain);
+      tag = 'İnternet (yavaş, ~6 sn)';
+    } else {
+      child = const Text('Canlı kare bekleniyor...',
+          style: TextStyle(color: Colors.white70));
+      tag = '';
+    }
+    return Container(
+      color: Colors.black,
+      width: double.infinity,
+      height: MediaQuery.of(context).size.height * 0.42,
+      child: Stack(alignment: Alignment.center, children: [
+        child,
+        if (tag.isNotEmpty)
+          Positioned(
+              top: 6,
+              left: 8,
+              child: Text(tag, style: const TextStyle(color: Colors.white70, fontSize: 11))),
+      ]),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
+    final beatOk =
+        _lastBeat != null && DateTime.now().difference(_lastBeat!).inSeconds < 75;
     return Scaffold(
-      appBar: AppBar(title: Text('Panel  •  ${widget.room}')),
-      body: Column(children: [
-        Wrap(spacing: 4, children: [
-          IconButton(
-              tooltip: 'Fener aç/kapa',
-              icon: const Icon(Icons.flashlight_on),
-              onPressed: () => _cloud.sendCommand('torch')),
-          IconButton(
-              tooltip: 'Alarm çal',
-              icon: const Icon(Icons.campaign),
-              onPressed: () => _cloud.sendCommand('alarm')),
-          IconButton(
-              tooltip: 'Alarmı sustur',
-              icon: const Icon(Icons.volume_off),
-              onPressed: () => _cloud.sendCommand('alarm_stop')),
-          IconButton(
-              tooltip: 'Canlı izle',
-              icon: Icon(_live ? Icons.stop_circle : Icons.videocam),
-              onPressed: _toggleLive),
-          IconButton(
-              tooltip: 'Telefon bildirimi nasıl alınır',
-              icon: const Icon(Icons.notifications_active),
-              onPressed: () => showDialog(
-                  context: context,
-                  builder: (_) => AlertDialog(
-                        title: const Text('Bildirim kurulumu'),
-                        content: SelectableText(
-                            'Bu telefonda ücretsiz "ntfy" uygulamasını kur, '
-                            '"+" ile konuya abone ol ve şu adı yaz:\n\n'
-                            '${_cloud.ntfyTopic}\n\n'
-                            'Uygulama kapalıyken de odaya biri girince bildirim gelir.'),
-                      ))),
-        ]),
-        Wrap(spacing: 4, children: [
-          PopupMenuButton<String>(
-            tooltip: 'Mod seç',
-            icon: const Icon(Icons.tune),
-            onSelected: (m) => _cloud.sendCommand('mode', text: m),
-            itemBuilder: (_) => [
-              for (final m in [
-                'Misafir', 'Nöbetçi', 'Kırmızı alarm', 'Hayalet', 'Gözcü', 'Uyku'
-              ])
-                PopupMenuItem(value: m, child: Text(m))
-            ],
+      appBar: AppBar(
+        title: Text('Panel  •  ${widget.room}', style: const TextStyle(fontSize: 16)),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Row(children: [
+              Icon(Icons.circle, size: 12, color: beatOk ? Colors.green : Colors.red),
+              const SizedBox(width: 4),
+              Text(beatOk ? 'Kamera bağlı' : 'Kamera yok',
+                  style: const TextStyle(fontSize: 12)),
+            ]),
           ),
-          IconButton(
-              tooltip: 'Heykel oyunu',
-              icon: const Icon(Icons.accessibility_new),
-              onPressed: () => _cloud.sendCommand('game_heykel')),
-          IconButton(
-              tooltip: 'Yalan makinesi (oyun)',
-              icon: const Icon(Icons.psychology),
-              onPressed: () => _cloud.sendCommand('game_yalan')),
-          IconButton(
-              tooltip: 'Önce fotoğrafını kaydet',
-              icon: const Icon(Icons.photo_camera_back),
-              onPressed: () => _cloud.sendCommand('baseline')),
-          IconButton(
-              tooltip: 'Sonra: farkı göster',
-              icon: const Icon(Icons.compare),
-              onPressed: () => _cloud.sendCommand('compare')),
-          IconButton(
-              tooltip: 'Hareket ısı haritası',
-              icon: const Icon(Icons.grid_on),
-              onPressed: () => _cloud.sendCommand('heatmap')),
-          IconButton(
-              tooltip: 'Olay özeti',
-              icon: const Icon(Icons.summarize),
-              onPressed: _summary),
-        ]),
-        if (_live)
-          _liveUrl == null
-              ? const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Text('Canlı kare bekleniyor...'))
-              : Image.network(_liveUrl!, height: 220, gaplessPlayback: true),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: Row(children: [
-            Expanded(
-              child: TextField(
-                controller: _text,
-                decoration: const InputDecoration(
-                    hintText: 'Çocuğa söylenecek mesaj (telefon sesli okur)'),
-                onSubmitted: (_) => _say(),
-              ),
-            ),
-            IconButton(
-                tooltip: 'Konuş, yazıya çevirip okutsun',
-                icon: Icon(_listening ? Icons.mic : Icons.mic_none,
-                    color: _listening ? Colors.red : null),
-                onPressed: _mic),
-            IconButton(icon: const Icon(Icons.send), onPressed: _say),
-          ]),
-        ),
-        const Divider(),
+        ],
+      ),
+      body: Column(children: [
+        if (_live) _liveBox(),
         Expanded(
           child: _events.isEmpty
               ? const Center(child: Text('Henüz olay yok'))
@@ -267,15 +302,22 @@ class _PanelScreenState extends State<PanelScreen> {
                   itemBuilder: (context, i) {
                     final e = _events[i];
                     final photo = e.photo;
+                    final alert = e.type == 'uyarı';
                     return ListTile(
                       leading: photo == null
-                          ? const Icon(Icons.notifications)
+                          ? Icon(alert ? Icons.warning_amber : Icons.notifications,
+                              color: alert ? Colors.red : null)
                           : GestureDetector(
                               onTap: () => showDialog(
                                   context: context,
                                   builder: (_) =>
                                       Dialog(child: Image.network(photo))),
-                              child: _thumb(photo),
+                              child: Image.network(photo,
+                                  width: 56,
+                                  height: 56,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) =>
+                                      const Icon(Icons.image_not_supported)),
                             ),
                       title: Text(e.text),
                       subtitle: Text(
@@ -286,6 +328,80 @@ class _PanelScreenState extends State<PanelScreen> {
                 ),
         ),
       ]),
+      // Tuşlar altta
+      bottomNavigationBar: Material(
+        elevation: 8,
+        child: SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 4, 0),
+              child: Row(children: [
+                Expanded(
+                  child: TextField(
+                    controller: _text,
+                    decoration: const InputDecoration(
+                        hintText: 'Çocuğa söylenecek mesaj (telefon sesli okur)'),
+                    onSubmitted: (_) => _say(),
+                  ),
+                ),
+                IconButton(
+                    tooltip: 'Konuş, yazıya çevirip okutsun',
+                    icon: Icon(_listening ? Icons.mic : Icons.mic_none,
+                        color: _listening ? Colors.red : null),
+                    onPressed: _mic),
+                IconButton(icon: const Icon(Icons.send), onPressed: _say),
+              ]),
+            ),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(children: [
+                _tool(Icons.flashlight_on, 'Fener', () => _cmd('torch', label: 'Fener')),
+                _tool(Icons.campaign, 'Alarm', () => _cmd('alarm', label: 'Alarm')),
+                _tool(Icons.volume_off, 'Sustur',
+                    () => _cmd('alarm_stop', label: 'Sustur')),
+                _tool(_live ? Icons.stop_circle : Icons.videocam, 'Canlı', _toggleLive),
+                _tool(Icons.zoom_in, 'Yakın', () => _cmd('zoom_in', label: 'Yakınlaştır')),
+                _tool(Icons.zoom_out, 'Uzak', () => _cmd('zoom_out', label: 'Uzaklaştır')),
+                PopupMenuButton<String>(
+                  tooltip: 'Mod seç',
+                  onSelected: (m) => _cmd('mode', text: m, label: 'Mod: $m'),
+                  itemBuilder: (_) => [
+                    for (final m in [
+                      'Misafir', 'Nöbetçi', 'Kırmızı alarm', 'Hayalet', 'Gözcü', 'Uyku'
+                    ])
+                      PopupMenuItem(value: m, child: Text(m))
+                  ],
+                  child: _look(Icons.tune, 'Mod'),
+                ),
+                _tool(Icons.face, 'Beni tanıt',
+                    () => _cmd('enroll', label: 'Beni tanıt')),
+                _tool(Icons.accessibility_new, 'Heykel',
+                    () => _cmd('game_heykel', label: 'Heykel oyunu')),
+                _tool(Icons.psychology, 'Yalan',
+                    () => _cmd('game_yalan', label: 'Yalan makinesi')),
+                _tool(Icons.photo_camera_back, 'Önce',
+                    () => _cmd('baseline', label: 'Önce fotoğrafı')),
+                _tool(Icons.compare, 'Fark', () => _cmd('compare', label: 'Fark')),
+                _tool(Icons.grid_on, 'Isı', () => _cmd('heatmap', label: 'Isı haritası')),
+                _tool(Icons.summarize, 'Özet', _summary),
+                _tool(
+                    Icons.notifications_active,
+                    'Bildirim',
+                    () => showDialog(
+                        context: context,
+                        builder: (_) => AlertDialog(
+                              title: const Text('Bildirim kurulumu'),
+                              content: SelectableText(
+                                  'Bu telefonda ücretsiz "ntfy" uygulamasını kur, '
+                                  '"+" ile konuya abone ol ve şu adı yaz:\n\n'
+                                  '${_cloud.ntfyTopic}\n\n'
+                                  'Uygulama kapalıyken de odaya biri girince bildirim gelir.'),
+                            ))),
+              ]),
+            ),
+          ]),
+        ),
+      ),
     );
   }
 }

@@ -28,6 +28,9 @@ perms = "".join(
     for n in ["CAMERA", "RECORD_AUDIO", "INTERNET", "USE_BIOMETRIC",
               "POST_NOTIFICATIONS", "WAKE_LOCK"]
 )
+if "<application" not in s:
+    fail("AndroidManifest.xml'de <application> bulunamadı")
+s = s.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
 s, n = re.subn(r"(<manifest[^>]*>)", r"\1\n" + perms, s, count=1)
 if n != 1:
     fail("AndroidManifest.xml'de <manifest> bulunamadı")
