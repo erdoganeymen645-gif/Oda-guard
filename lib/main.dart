@@ -108,7 +108,7 @@ class _RoleScreenState extends State<RoleScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Oda Guard v11b')),
+      appBar: AppBar(title: const Text('Oda Guard v11c')),
       body: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(

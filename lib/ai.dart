@@ -3,9 +3,14 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import 'keys.dart';
+
 /// Anahtar koda yazılmaz, derlemede GitHub secret'tan gelir:
 /// --dart-define=GEMINI_KEY=...
-const _geminiKey = String.fromEnvironment('GEMINI_KEY');
+const _envKey = String.fromEnvironment('GEMINI_KEY');
+
+/// GitHub secret doluysa o, değilse keys.dart içindeki anahtar kullanılır.
+String get _geminiKey => _envKey.isNotEmpty ? _envKey : kGeminiKey;
 
 class Ai {
   static bool get hasKey => _geminiKey.isNotEmpty;
