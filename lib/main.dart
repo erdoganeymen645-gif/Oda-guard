@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
@@ -209,7 +210,7 @@ class _CameraScreenState extends State<CameraScreen> {
   Uint8List? _liveJpeg; // yerel ağdan akıcı canlı izleme için son kare
   HttpServer? _server;
   final List<_LiveClient> _clients = [];
-  int _liveGapMs = 100; // kare aralığı, telefon yetişemezse kendiliğinden açılır
+  int _liveGapMs = 40; // en sık ~25 kare/sn; asıl hızı dönüştürme süresi belirler
   bool _busy = false;
 
   @override
@@ -391,14 +392,21 @@ class _CameraScreenState extends State<CameraScreen> {
         _server = await HttpServer.bind(InternetAddress.anyIPv4, 8080, shared: true);
         _server!.listen(_serve);
       }
-      String? ip;
+      // Wi-Fi adresi ve (varsa) Tailscale 100.x adresi: panel hangisi çalışırsa onu kullanır
+      final ips = <String>[];
       for (final ni in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
         for (final a in ni.addresses) {
           if (a.isLoopback) continue;
-          if (ip == null || ni.name.startsWith('wlan')) ip = a.address;
+          if (ni.name.startsWith('wlan')) {
+            ips.insert(0, a.address);
+          } else {
+            ips.add(a.address);
+          }
         }
       }
-      if (ip != null) await _cloud.sendEvent('ip', 'http://$ip:8080');
+      if (ips.isNotEmpty) {
+        await _cloud.sendEvent('ip', ips.map((a) => 'http://$a:8080').join(','));
+      }
     } catch (_) {}
   }
 
@@ -453,61 +461,59 @@ class _CameraScreenState extends State<CameraScreen> {
     _clients.clear();
   }
 
-  // Yerel ağda panel bağlıysa büyük ve akıcı kare akıtır; değilse internetten
-  // 6 sn'de bir küçük kare gider. Panel bağlıyken internete kare göndermeyiz.
+  // Yerel ağda panel bağlıysa akıcı kare akıtır (kare dönüştürme ayrı iş parçacığında,
+  // arayüz takılmaz); değilse internetten 6 sn'de bir küçük kare gider.
+  bool _liveJob = false;
+  int _liveW = 640;
+
   void _pushLive(CameraImage ci, DateTime now) {
+    if (_liveJob) return; // önceki kare daha bitmedi
     final lan = _clients.isNotEmpty;
+    if (!lan && now.difference(_lastRemote).inSeconds < 6) return;
+    final fr = _frameArgs(ci, lan ? _liveW : 320, lan ? 60 : 55);
+    if (fr == null) return;
+    _liveJob = true;
     final sw = Stopwatch()..start();
-    final jpg = lan ? _colorJpeg(ci, 480, 60) : _colorJpeg(ci, 320, 55);
-    if (jpg == null) return;
-    _liveJpeg = jpg;
-    if (lan) {
-      _broadcast(jpg);
-    } else if (now.difference(_lastRemote).inSeconds >= 6) {
-      _lastRemote = now;
-      _cloud.setLiveFrame(base64Encode(jpg));
-    }
-    final ms = sw.elapsedMilliseconds;
-    _liveGapMs = ms * 2 > 100 ? ms * 2 : 100;
+    Isolate.run(() => _encodeFr(fr)).then((jpg) {
+      _liveJob = false;
+      if (jpg == null || !_live) return;
+      _liveJpeg = jpg;
+      if (_clients.isNotEmpty) {
+        _broadcast(jpg);
+      } else if (DateTime.now().difference(_lastRemote).inSeconds >= 6) {
+        _lastRemote = DateTime.now();
+        _cloud.setLiveFrame(base64Encode(jpg));
+      }
+      // Telefon yavaşsa çözünürlüğü düşür, hızlıysa yükselt
+      _liveW = sw.elapsedMilliseconds > 160 ? 426 : 640;
+    }, onError: (_) {
+      _liveJob = false;
+    });
   }
 
-  static int _c(num v) => v < 0 ? 0 : (v > 255 ? 255 : v.toInt());
-
-  /// NV21 kareyi küçültüp renkli JPEG yapar.
-  Uint8List? _colorJpeg(CameraImage ci, int width, int quality) {
+  _Fr? _frameArgs(CameraImage ci, int width, int quality) {
     try {
       final w = ci.width, h = ci.height;
-      final buf = ci.planes[0].bytes;
       final stride = ci.planes[0].bytesPerRow;
-      final s = w ~/ width < 1 ? 1 : w ~/ width;
-      final ow = w ~/ s, oh = h ~/ s;
-      final vuBase = stride * h;
-      final hasChroma =
-          ci.planes.length == 1 && buf.length >= vuBase + stride * (h ~/ 2);
-      var im = img.Image(width: ow, height: oh);
-      for (var oy = 0; oy < oh; oy++) {
-        final y = oy * s;
-        for (var ox = 0; ox < ow; ox++) {
-          final x = ox * s;
-          final yy = buf[y * stride + x];
-          var r = yy, g = yy, b = yy;
-          if (hasChroma) {
-            final i = vuBase + (y >> 1) * stride + (x & ~1);
-            final v = buf[i] - 128;
-            final u = buf[i + 1] - 128;
-            r = _c(yy + 1.402 * v);
-            g = _c(yy - 0.344 * u - 0.714 * v);
-            b = _c(yy + 1.772 * u);
-          }
-          im.setPixelRgb(ox, oy, r, g, b);
-        }
-      }
-      final rot = _controller!.description.sensorOrientation;
-      if (rot != 0) im = img.copyRotate(im, angle: rot);
-      return img.encodeJpg(im, quality: quality);
+      return _Fr(
+        Uint8List.fromList(ci.planes[0].bytes), // kare bu çağrıdan sonra geçersiz olur
+        w,
+        h,
+        stride,
+        ci.planes.length == 1,
+        width,
+        quality,
+        _controller!.description.sensorOrientation,
+      );
     } catch (_) {
       return null;
     }
+  }
+
+  /// NV21 kareyi küçültüp renkli JPEG yapar (yapay zeka karesi için, aynı iş parçacığında).
+  Uint8List? _colorJpeg(CameraImage ci, int width, int quality) {
+    final f = _frameArgs(ci, width, quality);
+    return f == null ? null : _encodeFr(f);
   }
 
   Future<String> _ownerPath() async =>
@@ -1089,5 +1095,58 @@ class _CameraScreenState extends State<CameraScreen> {
               ),
             ]),
     );
+  }
+}
+
+
+// ---------------------------------------------------------- Kare dönüştürme
+class _Fr {
+  final Uint8List buf;
+  final int w, h, stride;
+  final bool single; // tek düzlem: NV21 (Y + VU birlikte)
+  final int width, quality, rot;
+  _Fr(this.buf, this.w, this.h, this.stride, this.single, this.width,
+      this.quality, this.rot);
+}
+
+int _cl(int v) => v < 0 ? 0 : (v > 255 ? 255 : v);
+
+/// Üst düzey işlev: Isolate.run içinde çalışabilir.
+Uint8List? _encodeFr(_Fr f) {
+  try {
+    final w = f.w, h = f.h, stride = f.stride, buf = f.buf;
+    final s = w ~/ f.width < 1 ? 1 : w ~/ f.width;
+    final ow = w ~/ s, oh = h ~/ s;
+    final vuBase = stride * h;
+    final hasChroma = f.single && buf.length >= vuBase + stride * (h ~/ 2);
+    final rgb = Uint8List(ow * oh * 3);
+    var k = 0;
+    for (var oy = 0; oy < oh; oy++) {
+      final y = oy * s;
+      final row = y * stride;
+      final crow = vuBase + (y >> 1) * stride;
+      for (var ox = 0; ox < ow; ox++) {
+        final x = ox * s;
+        final yy = buf[row + x];
+        if (hasChroma) {
+          final i = crow + (x & ~1);
+          final v = buf[i] - 128;
+          final u = buf[i + 1] - 128;
+          rgb[k++] = _cl(yy + ((359 * v) >> 8));
+          rgb[k++] = _cl(yy - ((88 * u + 183 * v) >> 8));
+          rgb[k++] = _cl(yy + ((454 * u) >> 8));
+        } else {
+          rgb[k++] = yy;
+          rgb[k++] = yy;
+          rgb[k++] = yy;
+        }
+      }
+    }
+    var im = img.Image.fromBytes(
+        width: ow, height: oh, bytes: rgb.buffer, numChannels: 3);
+    if (f.rot != 0) im = img.copyRotate(im, angle: f.rot);
+    return img.encodeJpg(im, quality: f.quality);
+  } catch (_) {
+    return null;
   }
 }

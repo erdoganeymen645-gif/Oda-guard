@@ -36,7 +36,8 @@ class _PanelScreenState extends State<PanelScreen> {
   final List<_Ev> _events = [];
   DateTime? _lastBeat; // kamera telefonundan son "buradayım" sinyali
   String? _liveUrl; // internetten gelen yavaş kare
-  String? _lanUrl; // kamera telefonunun yerel ağ adresi
+  String? _lanUrl; // kamera telefonunun adres(ler)i, virgülle ayrılmış
+  int _lanIdx = 0; // sıradaki denenecek adres
   Uint8List? _lanBytes; // yerel ağdan gelen akıcı kare
   DateTime? _lanAt;
   bool _polling = false;
@@ -150,7 +151,8 @@ class _PanelScreenState extends State<PanelScreen> {
     var fails = 0;
     try {
       while (_live && mounted) {
-        final url = _lanUrl;
+        final all = _lanUrl?.split(',').where((u) => u.isNotEmpty).toList();
+        final url = (all == null || all.isEmpty) ? null : all[_lanIdx % all.length];
         if (url == null) {
           await Future.delayed(const Duration(seconds: 1));
           continue;
@@ -159,7 +161,7 @@ class _PanelScreenState extends State<PanelScreen> {
         try {
           final res = await client
               .send(http.Request('GET', Uri.parse('$url/stream')))
-              .timeout(const Duration(seconds: 5));
+              .timeout(const Duration(seconds: 3));
           if (res.statusCode == 200) {
             fails = 0;
             var acc = Uint8List(0);
@@ -196,6 +198,7 @@ class _PanelScreenState extends State<PanelScreen> {
           }
         } catch (_) {
           fails++;
+          _lanIdx++; // bu adres çalışmadı, sıradakini dene
         } finally {
           client.close();
         }

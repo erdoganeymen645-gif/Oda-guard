@@ -80,7 +80,10 @@ class NtfyStream {
       } finally {
         c.close();
       }
-      if (!_stop) await Future.delayed(const Duration(seconds: 3));
+      if (!_stop) {
+        await Future.delayed(
+            Duration(seconds: ntfyError == null ? 3 : 20)); // hata varsa seyrek dene
+      }
     }
   }
 }
