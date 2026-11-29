@@ -23,6 +23,11 @@ jobs:
       - name: Android ayarlarını yama
         run: python3 tools/setup_android.py
       - run: flutter pub get
+      - name: Eski eklenti yaması (proguard)
+        run: |
+          grep -rl --include='build.gradle*' "proguard-android.txt" "$HOME/.pub-cache/hosted/pub.dev"/*/android/ 2>/dev/null \
+            | xargs -r sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g"
+          echo "yama tamam"
       - name: APK derle
         run: flutter build apk --release --dart-define=YT_API_KEY=${{ secrets.YT_API_KEY }}
       - name: Release olarak yükle

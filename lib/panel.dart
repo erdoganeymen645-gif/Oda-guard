@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:speech_to_text/speech_to_text.dart';
 
 import 'cloud.dart';
 
@@ -30,6 +31,9 @@ class _PanelScreenState extends State<PanelScreen> {
   final List<_Ev> _events = [];
   String? _liveUrl;
   bool _live = false;
+  final _stt = SpeechToText();
+  bool _sttReady = false;
+  bool _listening = false;
 
   @override
   void initState() {
@@ -43,6 +47,7 @@ class _PanelScreenState extends State<PanelScreen> {
     if (_live) _cloud.sendCommand('live_off');
     _evSub?.stop();
     _liveSub?.stop();
+    _stt.stop();
     _text.dispose();
     super.dispose();
   }
@@ -82,6 +87,41 @@ class _PanelScreenState extends State<PanelScreen> {
       _liveSub = null;
       setState(() => _liveUrl = null);
     }
+  }
+
+  // Mikrofon: konuşunca yazıya çevirir, kamera telefonuna sesli okutur
+  Future<void> _mic() async {
+    if (_listening) {
+      await _stt.stop();
+      if (mounted) setState(() => _listening = false);
+      return;
+    }
+    if (!_sttReady) {
+      _sttReady = await _stt.initialize(onStatus: (s) {
+        if ((s == 'done' || s == 'notListening') && mounted) {
+          setState(() => _listening = false);
+        }
+      });
+    }
+    if (!_sttReady) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Mikrofon veya ses tanıma açılamadı (izin ver).')));
+      }
+      return;
+    }
+    setState(() => _listening = true);
+    await _stt.listen(
+      localeId: 'tr_TR',
+      listenFor: const Duration(seconds: 15),
+      onResult: (r) {
+        _text.text = r.recognizedWords;
+        if (r.finalResult) {
+          if (mounted) setState(() => _listening = false);
+          _say();
+        }
+      },
+    );
   }
 
   void _say() {
@@ -239,6 +279,11 @@ class _PanelScreenState extends State<PanelScreen> {
                 onSubmitted: (_) => _say(),
               ),
             ),
+            IconButton(
+                tooltip: 'Konuş, yazıya çevirip okutsun',
+                icon: Icon(_listening ? Icons.mic : Icons.mic_none,
+                    color: _listening ? Colors.red : null),
+                onPressed: _mic),
             IconButton(icon: const Icon(Icons.send), onPressed: _say),
           ]),
         ),
