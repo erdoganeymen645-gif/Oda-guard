@@ -154,27 +154,6 @@ class _PanelScreenState extends State<PanelScreen> {
     );
   }
 
-  Future<void> _askSong() async {
-    final c = TextEditingController();
-    final q = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Hangi şarkı?'),
-        content: TextField(
-            controller: c,
-            autofocus: true,
-            decoration: const InputDecoration(hintText: 'Şarkı veya sanatçı adı')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Vazgeç')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, c.text.trim()),
-              child: const Text('Çal')),
-        ],
-      ),
-    );
-    if (q != null && q.isNotEmpty) _cloud.sendCommand('song', text: q);
-  }
-
   Widget _thumb(String url) => Image.network(url,
       width: 56,
       height: 56,
@@ -245,14 +224,6 @@ class _PanelScreenState extends State<PanelScreen> {
               tooltip: 'Sonra: farkı göster',
               icon: const Icon(Icons.compare),
               onPressed: () => _cloud.sendCommand('compare')),
-          IconButton(
-              tooltip: 'Şarkı aç (YouTube)',
-              icon: const Icon(Icons.music_note),
-              onPressed: _askSong),
-          IconButton(
-              tooltip: 'Şarkıyı durdur',
-              icon: const Icon(Icons.pause_circle),
-              onPressed: () => _cloud.sendCommand('song_stop')),
           IconButton(
               tooltip: 'Hareket ısı haritası',
               icon: const Icon(Icons.grid_on),

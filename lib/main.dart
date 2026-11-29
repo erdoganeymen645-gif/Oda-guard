@@ -9,13 +9,11 @@ import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:noise_meter/noise_meter.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:youtube_player_flutter/youtube_player_flutter.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import 'cloud.dart';
 import 'faces.dart';
 import 'lock.dart';
-import 'music.dart';
 import 'panel.dart';
 import 'welcome.dart';
 
@@ -151,7 +149,6 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _heykelMoved = false;
   Uint8List? _baseline;
   void Function(CameraImage)? _snapAction; // bir sonraki kareyle çalışır
-  YoutubePlayerController? _yt; // şarkı çalar (görünmez 1x1 oynatıcı)
   static const _gw = 8, _gh = 6; // hareket yoğunluk ızgarası
   StreamSubscription<NoiseReading>? _noiseSub;
   DateTime _lastNoise = DateTime.fromMillisecondsSinceEpoch(0);
@@ -224,12 +221,6 @@ class _CameraScreenState extends State<CameraScreen> {
         break;
       case 'compare':
         _compare();
-        break;
-      case 'song':
-        _playSong(text);
-        break;
-      case 'song_stop':
-        _yt?.pause();
         break;
       case 'heatmap':
         _sendHeatmap();
@@ -333,7 +324,6 @@ class _CameraScreenState extends State<CameraScreen> {
         await _cloud.sendEvent('karşılama', text, photoPath: best.path);
         _cloud.notify('Karşılama tamamlandı, ayrıntı panelde.');
         await _welcome.offerStory(r);
-        await _welcome.offerSong(_playSong);
       } else {
         final text = 'Hareket algılandı (skor ${score.toStringAsFixed(1)})';
         setState(() => _events.insert(0, '$t  $text'));
@@ -453,31 +443,6 @@ class _CameraScreenState extends State<CameraScreen> {
     };
   }
 
-  Future<void> _playSong(String query) async {
-    if (!Music.hasKey) {
-      await _welcome.say('Şarkı için YouTube anahtarı eksik.');
-      return;
-    }
-    final r = await Music.search(query);
-    if (r == null) {
-      await _welcome.say('Bu şarkıyı bulamadım.');
-      return;
-    }
-    await _welcome.say('Tamam, çalıyorum.');
-    if (!mounted) return;
-    setState(() {
-      if (_yt == null) {
-        _yt = YoutubePlayerController(
-          initialVideoId: r.id,
-          flags: const YoutubePlayerFlags(autoPlay: true, hideControls: true),
-        );
-      } else {
-        _yt!.load(r.id);
-      }
-    });
-    _cloud.sendEvent('şarkı', 'Çalıyor: ${r.title}');
-  }
-
   void _sendHeatmap() {
     final mx = _heat.reduce((a, b) => a > b ? a : b);
     if (mx == 0) {
@@ -539,7 +504,6 @@ class _CameraScreenState extends State<CameraScreen> {
   @override
   void dispose() {
     _cmdSub?.stop();
-    _yt?.dispose();
     _noiseSub?.cancel();
     _controller?.dispose();
     _player.dispose();
@@ -556,8 +520,6 @@ class _CameraScreenState extends State<CameraScreen> {
           : Column(children: [
               AspectRatio(
                   aspectRatio: c.value.aspectRatio, child: CameraPreview(c)),
-              if (_yt != null)
-                SizedBox(width: 1, height: 1, child: YoutubePlayer(controller: _yt!)),
               Wrap(spacing: 8, children: [
                 IconButton(
                   tooltip: 'Fener',

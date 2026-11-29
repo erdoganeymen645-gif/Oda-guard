@@ -29,7 +29,16 @@ jobs:
             | xargs -r sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g"
           echo "yama tamam"
       - name: APK derle
-        run: flutter build apk --release --dart-define=YT_API_KEY=${{ secrets.YT_API_KEY }}
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build apk --release 2>&1 | tee build.log
+      - name: Hata özeti
+        if: failure()
+        shell: bash
+        run: |
+          MSG=$(grep -B2 -A12 -E "What went wrong|Execution failed|error:|Error:" build.log | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Derleme hatasi::$MSG"
       - name: Release olarak yükle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
