@@ -5,14 +5,15 @@ import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:camera/camera.dart';
-import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 import 'package:noise_meter/noise_meter.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:youtube_player_flutter/youtube_player_flutter.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'ai.dart';
 import 'cloud.dart';
 import 'faces.dart';
 import 'lock.dart';
@@ -24,7 +25,6 @@ late List<CameraDescription> cameras;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(); // ayarlar google-services.json'dan gelir
   cameras = await availableCameras();
   runApp(MaterialApp(
     title: 'Oda Guard',
@@ -79,6 +79,7 @@ class RoleScreen extends StatefulWidget {
 
 class _RoleScreenState extends State<RoleScreen> {
   final _room = TextEditingController();
+  final _ip = TextEditingController();
 
   void _go(Widget Function(String room) build) {
     final code = _room.text.trim();
@@ -105,6 +106,13 @@ class _RoleScreenState extends State<RoleScreen> {
               decoration: const InputDecoration(
                   labelText: 'Oda kodu (iki telefonda aynı, tahmin edilmesi zor olsun)'),
             ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _ip,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                  labelText: 'Panel için: kamera telefonunun IP adresi (örn. 192.168.1.23)'),
+            ),
             const SizedBox(height: 24),
             FilledButton.icon(
               icon: const Icon(Icons.videocam),
@@ -115,7 +123,7 @@ class _RoleScreenState extends State<RoleScreen> {
             OutlinedButton.icon(
               icon: const Icon(Icons.dashboard),
               label: const Text('Panel (benim telefonum)'),
-              onPressed: () => _go((r) => PanelScreen(room: r)),
+              onPressed: () => _go((r) => PanelScreen(room: r, host: _ip.text.trim())),
             ),
           ],
         ),
@@ -139,6 +147,10 @@ class _CameraScreenState extends State<CameraScreen> {
   final _welcome = Welcome();
   late final Cloud _cloud = Cloud(widget.room);
   StreamSubscription? _cmdSub;
+  String? _ip; // bu telefonun Wi-Fi adresi
+  ChildRecord? _lastChild; // en son karşılanan çocuk
+  DateTime? _welcomedAt; // karşılama tekrar etmesin (30 dk)
+  bool _hidden = false; // gizli mod: ekran kapkaranlık
   final List<String> _events = [];
 
   int _camIndex = 0;
@@ -170,7 +182,11 @@ class _CameraScreenState extends State<CameraScreen> {
   void initState() {
     super.initState();
     _welcome.init();
+    WakelockPlus.enable(); // ekran açık kalsın (kamera akışı için)
     _cmdSub = _cloud.listenCommands(_onCommand);
+    Cloud.localIp().then((v) {
+      if (mounted) setState(() => _ip = v);
+    });
     _init();
   }
 
@@ -235,6 +251,9 @@ class _CameraScreenState extends State<CameraScreen> {
         break;
       case 'heatmap':
         _sendHeatmap();
+        break;
+      case 'chat':
+        _chatWithChild();
         break;
     }
   }
@@ -305,9 +324,22 @@ class _CameraScreenState extends State<CameraScreen> {
     _stopNoise(); // karşılamada mikrofonu konuşma tanıma kullanır
     final c = _controller!;
     try {
+      final doWelcome = _welcomeMode &&
+          (_welcomedAt == null ||
+              DateTime.now().difference(_welcomedAt!).inMinutes >= 30);
       await c.stopImageStream();
-      if (!_welcomeMode && _alarmEnabled) {
-        await _player.play(AssetSource('alarm.wav'));
+      if (!doWelcome) {
+        // Kademeli uyarı: önce adıyla nazik söz. 7 yaş altına sadece nazik uyarı, siren yok.
+        final lc = _lastChild;
+        final small = lc != null && (lc.age ?? 99) < 7;
+        if (lc != null && lc.name.isNotEmpty) {
+          await _welcome.say(small
+              ? '${lc.name}, dikkat et, o eşya kırılabilir.'
+              : '${lc.name}, dur bakalım, eşyalara dokunma.');
+        }
+        if (_alarmEnabled && !small) {
+          await _player.play(AssetSource('alarm.wav'));
+        }
       }
       if (_mode == 'Kırmızı alarm' && !_torchOn) await _toggleTorch();
       final shot = await c.takePicture();
@@ -317,7 +349,7 @@ class _CameraScreenState extends State<CameraScreen> {
       await File(shot.path).copy(path);
       final t = TimeOfDay.now().format(context);
 
-      if (_welcomeMode) {
+      if (doWelcome) {
         // Soruları sorarken birkaç kare çek, en iyi portreyi seç
         final shots = <String>[path];
         final r = await _welcome.run(snap: () async {
@@ -327,15 +359,20 @@ class _CameraScreenState extends State<CameraScreen> {
           } catch (_) {}
         });
         final best = await Faces.pickBest(shots);
+        _lastChild = r;
+        _welcomedAt = DateTime.now();
         final text = '${r.summary}  •  ${best.faces} yüz görüldü';
         setState(() => _events.insert(0, text));
         await _cloud.sendEvent('karşılama', text, photoPath: best.path);
+        _aiDescribe(best.path);
         await _welcome.offerStory(r);
         await _welcome.offerSong(_playSong);
+        await _chatWithChild(); // yapay zeka sohbeti kendiliğinden başlar
       } else {
         final text = 'Hareket algılandı (skor ${score.toStringAsFixed(1)})';
         setState(() => _events.insert(0, '$t  $text'));
         await _cloud.sendEvent('hareket', text, photoPath: path);
+        _aiDescribe(path);
       }
     } catch (e) {
       if (mounted) setState(() => _events.insert(0, 'Hata: $e'));
@@ -476,6 +513,69 @@ class _CameraScreenState extends State<CameraScreen> {
     _cloud.sendEvent('şarkı', 'Çalıyor: ${r.title}');
   }
 
+  // Fotoğrafı yapay zekaya tarif ettirir, sonucu panele ayrı olay olarak yollar.
+  Future<void> _aiDescribe(String path) async {
+    if (!Ai.enabled) return;
+    try {
+      final b64 = Cloud.compressJpg(await File(path).readAsBytes(),
+          width: 512, quality: 60);
+      if (b64 == null) return;
+      final t = await Ai.describe(b64);
+      if (t != null) _cloud.sendEvent('analiz', 'Yapay zeka: $t');
+    } catch (_) {}
+  }
+
+  // Yapay zeka çocukla sohbet eder (panelden başlatılır). Yazışma panele düşer.
+  Future<void> _chatWithChild() async {
+    if (!Ai.enabled) {
+      await _welcome.say('Yapay zeka anahtarı eksik.');
+      return;
+    }
+    _stopNoise();
+    _busy = true; // sohbet sırasında hareket alarmı tetiklenmesin
+    final c = _lastChild;
+    final name = c?.name ?? '';
+    final hist = <Map<String, String>>[];
+    var silent = 0;
+    try {
+      await _welcome.say(name.isEmpty
+          ? 'Merhaba! Benimle sohbet etmek ister misin?'
+          : '$name, benimle sohbet etmek ister misin?');
+      for (var i = 0; i < 8 && silent < 2; i++) {
+        final said = await _welcome.hear(seconds: 8);
+        if (said.trim().isEmpty) {
+          silent++;
+          continue;
+        }
+        silent = 0;
+        final l = said.toLowerCase();
+        if (i == 0 && (l.contains('hayır') || l.contains('istemiyorum'))) {
+          await _welcome.say('Tamam, canın isteyince söylersin.');
+          break;
+        }
+        if (l.contains('güle güle') || l.contains('bitti') || l.contains('hoşça kal')) {
+          await _welcome.say('Görüşürüz!');
+          break;
+        }
+        hist.add({'role': 'user', 'text': said});
+        final reply = await Ai.chat(hist, name: name, age: c?.age);
+        if (reply == null) {
+          await _welcome.say('Şu an cevap veremiyorum.');
+          break;
+        }
+        hist.add({'role': 'model', 'text': reply});
+        await _welcome.say(reply);
+      }
+      final transcript = hist
+          .map((h) => (h['role'] == 'user' ? 'Çocuk: ' : 'Yapay zeka: ') + h['text']!)
+          .join('\n');
+      _cloud.sendEvent('sohbet', transcript.isEmpty ? 'Sohbet yapılmadı (çocuk istemedi ya da konuşmadı)' : transcript);
+    } finally {
+      _busy = false;
+      _startNoise();
+    }
+  }
+
   void _sendHeatmap() {
     final mx = _heat.reduce((a, b) => a > b ? a : b);
     if (mx == 0) {
@@ -538,6 +638,8 @@ class _CameraScreenState extends State<CameraScreen> {
     _cmdSub?.cancel();
     _yt?.dispose();
     _noiseSub?.cancel();
+    _cloud.stop();
+    WakelockPlus.disable();
     _controller?.dispose();
     _player.dispose();
     super.dispose();
@@ -546,8 +648,30 @@ class _CameraScreenState extends State<CameraScreen> {
   @override
   Widget build(BuildContext context) {
     final c = _controller;
+    if (_hidden && c != null && c.value.isInitialized) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(children: [
+          Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(width: 1, height: 1, child: CameraPreview(c))),
+          if (_yt != null)
+            Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                    width: 1, height: 1, child: YoutubePlayer(controller: _yt!))),
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onLongPress: () => setState(() => _hidden = false),
+              child: const ColoredBox(color: Colors.black),
+            ),
+          ),
+        ]),
+      );
+    }
     return Scaffold(
-      appBar: AppBar(title: Text('Kamera  •  ${widget.room}')),
+      appBar: AppBar(title: Text('Kamera  •  IP: ${_ip ?? "aranıyor..."}')),
       body: c == null || !c.value.isInitialized
           ? const Center(child: CircularProgressIndicator())
           : Column(children: [
@@ -579,6 +703,11 @@ class _CameraScreenState extends State<CameraScreen> {
                   tooltip: 'Alarmı sustur',
                   icon: const Icon(Icons.volume_off),
                   onPressed: () => _player.stop(),
+                ),
+                IconButton(
+                  tooltip: 'Gizli mod (ekran kararır, çıkmak için uzun bas)',
+                  icon: const Icon(Icons.visibility_off),
+                  onPressed: () => setState(() => _hidden = true),
                 ),
               ]),
               ListTile(
