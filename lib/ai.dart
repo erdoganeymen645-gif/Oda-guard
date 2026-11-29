@@ -11,9 +11,27 @@ class Ai {
   static bool get hasKey => _geminiKey.isNotEmpty;
   static const _models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
 
+  // Ücretsiz plan sınırına çarpmamak için günlük yumuşak sınır (bu telefonda)
+  static const dailyCap = 220;
+  static int _day = 0;
+  static int _count = 0;
+  static int get usedToday => _count;
+  static bool _quotaOk() {
+    final d = DateTime.now().millisecondsSinceEpoch ~/ 86400000;
+    if (d != _day) {
+      _day = d;
+      _count = 0;
+    }
+    return _count < dailyCap;
+  }
+
+  /// Sadece metin gönderir.
+  static Future<String?> chat(String prompt) => ask(prompt, const []);
+
   /// Bir metin + birkaç JPEG gönderir, kısa cevabı döner (olmazsa null).
   static Future<String?> ask(String prompt, List<Uint8List> jpgs) async {
-    if (!hasKey) return null;
+    if (!hasKey || !_quotaOk()) return null;
+    _count++;
     final parts = <Map<String, dynamic>>[
       {'text': prompt}
     ];

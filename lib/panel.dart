@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -6,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:speech_to_text/speech_to_text.dart';
 
+import 'ai.dart';
 import 'cloud.dart';
 
 class _Ev {
@@ -47,7 +49,7 @@ class _PanelScreenState extends State<PanelScreen> {
   void initState() {
     super.initState();
     // Son ~3 saatin geçmişini yükler, sonra yeni olayları canlı dinler
-    _evSub = _cloud.listenEvents(_onEvent, sinceSec: _startSec - 3 * 3600);
+    _evSub = _cloud.listenEvents(_onEvent, sinceSec: _startSec - 12 * 3600);
     _tick = Timer.periodic(const Duration(seconds: 5), (_) {
       if (mounted) setState(() {});
     });
@@ -87,7 +89,7 @@ class _PanelScreenState extends State<PanelScreen> {
     setState(() {
       _events.add(_Ev(type, text, when, photo));
       _events.sort((a, b) => b.ts.compareTo(a.ts));
-      if (_events.length > 100) _events.removeRange(100, _events.length);
+      if (_events.length > 400) _events.removeRange(400, _events.length);
     });
     // Panel açıkken yeni olayda titreşim + sistem sesi (geçmiş yüklenirken değil)
     if (t >= _startSec) {
@@ -125,11 +127,24 @@ class _PanelScreenState extends State<PanelScreen> {
     }
   }
 
-  // Aynı Wi-Fi'deyken kamera telefonundan akıcı kare çeker
+  static int _indexOf(Uint8List b, List<int> pat) {
+    for (var i = 0; i + pat.length <= b.length; i++) {
+      var ok = true;
+      for (var j = 0; j < pat.length; j++) {
+        if (b[i + j] != pat[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return i;
+    }
+    return -1;
+  }
+
+  // Aynı Wi-Fi'deyken kamera telefonundan kesintisiz MJPEG akışı okur
   Future<void> _pollLan() async {
     if (_polling) return;
     _polling = true;
-    final client = http.Client();
     var fails = 0;
     try {
       while (_live && mounted) {
@@ -138,29 +153,55 @@ class _PanelScreenState extends State<PanelScreen> {
           await Future.delayed(const Duration(seconds: 1));
           continue;
         }
+        final client = http.Client();
         try {
-          final r = await client
-              .get(Uri.parse('$url/frame'))
-              .timeout(const Duration(seconds: 2));
-          if (r.statusCode == 200 && r.bodyBytes.isNotEmpty) {
+          final res = await client
+              .send(http.Request('GET', Uri.parse('$url/stream')))
+              .timeout(const Duration(seconds: 5));
+          if (res.statusCode == 200) {
             fails = 0;
-            if (mounted) {
-              setState(() {
-                _lanBytes = r.bodyBytes;
-                _lanAt = DateTime.now();
-              });
+            var acc = Uint8List(0);
+            await for (final chunk
+                in res.stream.timeout(const Duration(seconds: 5))) {
+              if (!_live || !mounted) break;
+              final n = Uint8List(acc.length + chunk.length)
+                ..setRange(0, acc.length, acc)
+                ..setRange(acc.length, acc.length + chunk.length, chunk);
+              acc = n;
+              while (true) {
+                final h = _indexOf(acc, const [13, 10, 13, 10]);
+                if (h < 0) break;
+                final head = latin1.decode(acc.sublist(0, h), allowInvalid: true);
+                final m = RegExp(r'Content-Length:\s*(\d+)', caseSensitive: false)
+                    .firstMatch(head);
+                if (m == null) {
+                  acc = acc.sublist(h + 4);
+                  continue;
+                }
+                final len = int.parse(m.group(1)!);
+                final start = h + 4;
+                if (acc.length < start + len) break;
+                final frame = Uint8List.fromList(acc.sublist(start, start + len));
+                acc = acc.sublist(start + len);
+                if (mounted) {
+                  setState(() {
+                    _lanBytes = frame;
+                    _lanAt = DateTime.now();
+                  });
+                }
+              }
             }
-          } else {
-            await Future.delayed(const Duration(milliseconds: 300));
           }
         } catch (_) {
           fails++;
-          await Future.delayed(Duration(milliseconds: fails > 3 ? 2000 : 300));
+        } finally {
+          client.close();
         }
-        await Future.delayed(const Duration(milliseconds: 60));
+        if (_live && mounted) {
+          await Future.delayed(Duration(milliseconds: fails > 3 ? 2000 : 500));
+        }
       }
     } finally {
-      client.close();
       _polling = false;
     }
   }
@@ -207,6 +248,75 @@ class _PanelScreenState extends State<PanelScreen> {
     _text.clear();
   }
 
+  // Odaya sor: yazdığın soruyu kamera telefonu kare çekip yapay zekaya sorar
+  void _ask() {
+    final t = _text.text.trim();
+    if (t.isEmpty) return;
+    _cmd('ask', text: t, label: 'Soru');
+    _text.clear();
+  }
+
+  String _hm(DateTime d) =>
+      '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+
+  void _showDiary() {
+    final d = _events.where((e) => e.type == 'günlük').toList()
+      ..sort((a, b) => a.ts.compareTo(b.ts));
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Çocuk günlüğü'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: d.isEmpty
+              ? const Text('Henüz not yok. Çocuk odadayken yaklaşık 30 saniyede bir not düşer.')
+              : ListView(shrinkWrap: true, children: [
+                  for (final e in d)
+                    ListTile(
+                      dense: true,
+                      leading: Text(_hm(e.ts)),
+                      title: Text(e.text),
+                    ),
+                ]),
+        ),
+      ),
+    );
+  }
+
+  Future<String> _buildSummary() async {
+    if (!Ai.hasKey) return 'Yapay zeka anahtarı yok, özet çıkarılamadı.';
+    final ev = _events.toList()..sort((a, b) => a.ts.compareTo(b.ts));
+    if (ev.isEmpty) return 'Henüz kayıt yok.';
+    final recent = ev.length > 150 ? ev.sublist(ev.length - 150) : ev;
+    final lines = recent
+        .map((e) => '${_hm(e.ts)} [${e.type}] ${e.text.replaceAll("\n", " ")}')
+        .join('\n');
+    final r = await Ai.chat(
+        'Aşağıda bir ev odasındaki kamera/alarm sisteminin olay kayıtları var '
+        '(saat, tür, açıklama). Oda sahibi için Türkçe, 3-4 cümlelik düz yazı bir özet '
+        'çıkar: kaç çocuk geldi (karşılama kayıtlarına bak), ne yaptılar, kaç uyarı çıktı, '
+        'dikkat çeken bir şey var mı. Kayıtlarda olmayan hiçbir şeyi uydurma, suçlama yapma, '
+        'madde işareti kullanma. Kayıtlar:\n$lines');
+    return r ?? 'Özet alınamadı (günlük yapay zeka sınırı dolmuş olabilir).';
+  }
+
+  void _aiSummary() {
+    final f = _buildSummary();
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Yapay zeka özeti'),
+        content: FutureBuilder<String>(
+          future: f,
+          builder: (c, snap) => snap.hasData
+              ? SingleChildScrollView(child: SelectableText(snap.data!))
+              : const SizedBox(
+                  height: 60, child: Center(child: CircularProgressIndicator())),
+        ),
+      ),
+    );
+  }
+
   void _summary() {
     final byType = <String, int>{};
     final hours = <int, int>{};
@@ -224,7 +334,7 @@ class _PanelScreenState extends State<PanelScreen> {
     showDialog(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('Son olaylar (en fazla 3 saat)'),
+        title: const Text('Son olaylar (en fazla 12 saat)'),
         content: Text(lines.isEmpty ? 'Olay yok' : '$lines$peak'),
       ),
     );
@@ -249,7 +359,7 @@ class _PanelScreenState extends State<PanelScreen> {
     String tag;
     if (fresh) {
       child = Image.memory(_lanBytes!, gaplessPlayback: true, fit: BoxFit.contain);
-      tag = 'Yerel ağ (akıcı)';
+      tag = 'Yerel ağ (canlı akış)';
     } else if (_liveUrl != null) {
       child = Image.network(_liveUrl!, gaplessPlayback: true, fit: BoxFit.contain);
       tag = 'İnternet (yavaş, ~6 sn)';
@@ -273,6 +383,8 @@ class _PanelScreenState extends State<PanelScreen> {
     );
   }
 
+  List<_Ev> get _shown => _events.where((e) => e.type != 'günlük').toList();
+
   @override
   Widget build(BuildContext context) {
     final beatOk =
@@ -295,12 +407,12 @@ class _PanelScreenState extends State<PanelScreen> {
       body: Column(children: [
         if (_live) _liveBox(),
         Expanded(
-          child: _events.isEmpty
+          child: _shown.isEmpty
               ? const Center(child: Text('Henüz olay yok'))
               : ListView.builder(
-                  itemCount: _events.length,
+                  itemCount: _shown.length,
                   itemBuilder: (context, i) {
-                    final e = _events[i];
+                    final e = _shown[i];
                     final photo = e.photo;
                     final alert = e.type == 'uyarı';
                     return ListTile(
@@ -340,7 +452,7 @@ class _PanelScreenState extends State<PanelScreen> {
                   child: TextField(
                     controller: _text,
                     decoration: const InputDecoration(
-                        hintText: 'Çocuğa söylenecek mesaj (telefon sesli okur)'),
+                        hintText: 'Mesaj (▶ çocuğa okutur)  veya soru (? yapay zekaya sorar)'),
                     onSubmitted: (_) => _say(),
                   ),
                 ),
@@ -349,6 +461,10 @@ class _PanelScreenState extends State<PanelScreen> {
                     icon: Icon(_listening ? Icons.mic : Icons.mic_none,
                         color: _listening ? Colors.red : null),
                     onPressed: _mic),
+                IconButton(
+                    tooltip: 'Odaya sor (yapay zeka kare çekip cevaplar)',
+                    icon: const Icon(Icons.help_outline),
+                    onPressed: _ask),
                 IconButton(icon: const Icon(Icons.send), onPressed: _say),
               ]),
             ),
@@ -383,7 +499,15 @@ class _PanelScreenState extends State<PanelScreen> {
                     () => _cmd('baseline', label: 'Önce fotoğrafı')),
                 _tool(Icons.compare, 'Fark', () => _cmd('compare', label: 'Fark')),
                 _tool(Icons.grid_on, 'Isı', () => _cmd('heatmap', label: 'Isı haritası')),
-                _tool(Icons.summarize, 'Özet', _summary),
+                _tool(Icons.menu_book, 'Günlük', _showDiary),
+                _tool(Icons.auto_awesome, 'AI özet', _aiSummary),
+                _tool(Icons.extension, 'Bilmece',
+                    () => _cmd('game_bilmece', label: 'Bilmece')),
+                _tool(Icons.quiz, '20 Soru',
+                    () => _cmd('game_20soru', label: 'Yirmi soru')),
+                _tool(Icons.casino, 'Sayı',
+                    () => _cmd('game_sayi', label: 'Sayı tahmini')),
+                _tool(Icons.summarize, 'Sayım', _summary),
                 _tool(
                     Icons.notifications_active,
                     'Bildirim',

@@ -29,13 +29,14 @@ const _entryPrompt =
     'anlaşılamaz: kazara mı kasten mi diye tahmin yürütme, suçlama yapma, sadece '
     'görüleni yaz.';
 
-const _guardPrompt =
-    'Bu bir ev odasındaki kamera karesi. Oda sahibinin kuralları: çekmece, dolap '
+String _guardPromptFor(String who) =>
+    'Bu bir ev odasındaki kamera karesi.$who Oda sahibinin kuralları: çekmece, dolap '
     've bilgisayara dokunulmaz, eşyalara zarar verilmez. Karede kural ihlali ya da '
     'tehlike var mı (eşya düşmüş/kırılmış, çekmece veya dolap açık, bilgisayara '
     'dokunuluyor, tırmanma gibi)? Tek kareden niyet tahmin etme, suçlama yapma, '
     "sadece görüleni yaz. Cevabı şu biçimde ver: 'UYARI: <tek cümle>' ya da "
-    "'TAMAM: <ne olduğunu anlatan kısa cümle>'.";
+    "'TAMAM: <çocuğun ne yaptığını anlatan tek kısa günlük notu, örneğin lego ile oynuyor>'. "
+    "Odada kimse yoksa 'TAMAM: odada kimse görünmüyor' yaz.";
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -107,7 +108,7 @@ class _RoleScreenState extends State<RoleScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Oda Guard')),
+      appBar: AppBar(title: const Text('Oda Guard v11b')),
       body: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(
@@ -138,6 +139,13 @@ class _RoleScreenState extends State<RoleScreen> {
   }
 }
 
+// Canlı akışa bağlı panel (yerel ağ, MJPEG)
+class _LiveClient {
+  final HttpResponse res;
+  bool pending = false; // önceki kare henüz gitmediyse yenisi atlanır (yavaş ağda birikmez)
+  _LiveClient(this.res);
+}
+
 // ----------------------------------------------------------- Kamera telefonu
 class CameraScreen extends StatefulWidget {
   final String room;
@@ -164,6 +172,13 @@ class _CameraScreenState extends State<CameraScreen> {
   bool _live = false; // panel canlı izlemeyi açtı mı
   bool _alarmEnabled = true;
   bool _aiOn = true;
+  bool _voiceOn = true; // kural ihlalinde sesli uyarı
+  bool _diaryOn = true; // çocuk günlüğü (yapay zeka notları)
+  ChildRecord? _childRec; // odadaki son karşılanan çocuk
+  DateTime _childAt = DateTime.fromMillisecondsSinceEpoch(0);
+  String? _lastDiary;
+  DateTime _lastVoiceWarn = DateTime.fromMillisecondsSinceEpoch(0);
+  int _warnStreak = 0;
   String _mode = 'Misafir';
   static const _modes = ['Misafir', 'Nöbetçi', 'Kırmızı alarm', 'Hayalet', 'Gözcü', 'Uyku'];
   DateTime? _heykelUntil;
@@ -193,12 +208,15 @@ class _CameraScreenState extends State<CameraScreen> {
   Uint8List? _snapJpeg; // yapay zeka için son kare
   Uint8List? _liveJpeg; // yerel ağdan akıcı canlı izleme için son kare
   HttpServer? _server;
+  final List<_LiveClient> _clients = [];
+  int _liveGapMs = 100; // kare aralığı, telefon yetişemezse kendiliğinden açılır
   bool _busy = false;
 
   @override
   void initState() {
     super.initState();
     _welcome.init();
+    _welcome.onLog = (t) => _cloud.sendEvent('oyun', t);
     _cmdSub = _cloud.listenCommands(_onCommand);
     _cloud.sendEvent('nabiz', 'ok');
     _beatTimer = Timer.periodic(
@@ -251,6 +269,7 @@ class _CameraScreenState extends State<CameraScreen> {
         break;
       case 'live_off':
         _live = false;
+        _closeClients();
         break;
       case 'mode':
         _applyMode(text);
@@ -279,6 +298,18 @@ class _CameraScreenState extends State<CameraScreen> {
       case 'enroll':
         _enrollOwner();
         break;
+      case 'ask':
+        unawaited(_askRoom(text));
+        break;
+      case 'game_bilmece':
+        unawaited(_runVoice(() => _welcome.riddle(_child)));
+        break;
+      case 'game_20soru':
+        unawaited(_runVoice(() => _welcome.twentyQ(_child)));
+        break;
+      case 'game_sayi':
+        unawaited(_runVoice(() => _welcome.numberGame(_child)));
+        break;
     }
   }
 
@@ -287,7 +318,7 @@ class _CameraScreenState extends State<CameraScreen> {
     final now = DateTime.now();
 
     // Canlı izleme: yerel ağda ~6 kare/sn, internetten 6 sn'de bir
-    if (_live && now.difference(_lastLive).inMilliseconds >= 170) {
+    if (_live && now.difference(_lastLive).inMilliseconds >= _liveGapMs) {
       _lastLive = now;
       _pushLive(ci, now);
     }
@@ -368,6 +399,18 @@ class _CameraScreenState extends State<CameraScreen> {
   }
 
   void _serve(HttpRequest req) {
+    // /stream: kesintisiz MJPEG akışı (akıcı canlı video)
+    if (req.uri.path == '/stream') {
+      final res = req.response;
+      res.bufferOutput = false;
+      res.headers.set('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+      res.headers.set('Cache-Control', 'no-cache');
+      final c = _LiveClient(res);
+      _clients.add(c);
+      res.done.then((_) => _clients.remove(c), onError: (_) => _clients.remove(c));
+      return;
+    }
+    // /frame: tek kare (yedek)
     final j = _liveJpeg;
     if (j == null) {
       req.response.statusCode = 204;
@@ -378,14 +421,50 @@ class _CameraScreenState extends State<CameraScreen> {
     req.response.close();
   }
 
+  void _broadcast(Uint8List jpg) {
+    final head = utf8.encode(
+        '--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpg.length}\r\n\r\n');
+    final tail = utf8.encode('\r\n');
+    for (final c in List.of(_clients)) {
+      if (c.pending) continue;
+      c.pending = true;
+      try {
+        c.res.add(head);
+        c.res.add(jpg);
+        c.res.add(tail);
+        c.res.flush().then((_) => c.pending = false,
+            onError: (_) => _clients.remove(c));
+      } catch (_) {
+        _clients.remove(c);
+      }
+    }
+  }
+
+  void _closeClients() {
+    for (final c in List.of(_clients)) {
+      try {
+        c.res.close();
+      } catch (_) {}
+    }
+    _clients.clear();
+  }
+
+  // Yerel ağda panel bağlıysa büyük ve akıcı kare akıtır; değilse internetten
+  // 6 sn'de bir küçük kare gider. Panel bağlıyken internete kare göndermeyiz.
   void _pushLive(CameraImage ci, DateTime now) {
-    final jpg = _colorJpeg(ci, 320, 55);
+    final lan = _clients.isNotEmpty;
+    final sw = Stopwatch()..start();
+    final jpg = lan ? _colorJpeg(ci, 480, 60) : _colorJpeg(ci, 320, 55);
     if (jpg == null) return;
     _liveJpeg = jpg;
-    if (now.difference(_lastRemote).inSeconds >= 6) {
+    if (lan) {
+      _broadcast(jpg);
+    } else if (now.difference(_lastRemote).inSeconds >= 6) {
       _lastRemote = now;
       _cloud.setLiveFrame(base64Encode(jpg));
     }
+    final ms = sw.elapsedMilliseconds;
+    _liveGapMs = ms * 2 > 100 ? ms * 2 : 100;
   }
 
   static int _c(num v) => v < 0 ? 0 : (v > 255 ? 255 : v.toInt());
@@ -459,20 +538,115 @@ class _CameraScreenState extends State<CameraScreen> {
     } catch (_) {}
   }
 
-  // Çocuk odadayken ~30 sn'de bir yapay zeka kural/tehlike kontrolü
+  ChildRecord? get _child =>
+      (_childRec != null && DateTime.now().difference(_childAt).inMinutes < 45)
+          ? _childRec
+          : null;
+
+  // Kameradan o an taze bir renkli kare alır (olmazsa son kareyi verir)
+  Future<Uint8List?> _freshJpeg() async {
+    final done = Completer<Uint8List?>();
+    _snapAction = (ci) {
+      if (!done.isCompleted) done.complete(_colorJpeg(ci, 640, 70));
+    };
+    return done.future
+        .timeout(const Duration(seconds: 4), onTimeout: () => null);
+  }
+
+  // Panelden "odaya sor": kare çek, Gemini'ye sor, cevabı panele yaz
+  Future<void> _askRoom(String q) async {
+    final question = q.trim();
+    if (question.isEmpty) return;
+    if (!Ai.hasKey) {
+      _cloud.sendEvent('cevap', 'Yapay zeka anahtarı yok, soru cevaplanamadı.');
+      return;
+    }
+    final jpg = await _freshJpeg() ?? _snapJpeg;
+    if (jpg == null) {
+      _cloud.sendEvent('cevap', 'Kameradan kare alınamadı, tekrar dene.');
+      return;
+    }
+    final c = _child;
+    final who = c == null || c.name.isEmpty ? '' : ' Odadaki çocuğun adı ${c.name}.';
+    final r = await Ai.ask(
+        'Bu bir ev odasındaki kamera karesi.$who Oda sahibi soruyor: "$question". '
+        'Sadece karede gördüğüne dayanarak kısa Türkçe cevap ver (en fazla 3 cümle). '
+        'Görmediğin ya da emin olmadığın şeyi söyleme, "karede net görünmüyor" de. '
+        'Kişilerin niyetini tahmin etme, suçlama yapma.',
+        [jpg]);
+    await _cloud.sendEventB64(
+        'cevap',
+        'Soru: $question\nCevap: ${r ?? "Cevap alınamadı (günlük yapay zeka sınırı dolmuş olabilir)."}',
+        base64Encode(jpg));
+  }
+
+  // Dinleme gerektiren oyunlar: mikrofonu konuşma tanımaya bırakır
+  Future<void> _runVoice(Future<void> Function() f) async {
+    if (_busy) return;
+    _busy = true;
+    _stopNoise();
+    try {
+      await f();
+    } catch (_) {
+    } finally {
+      _grid = null;
+      _startNoise();
+      _busy = false;
+    }
+  }
+
+  // Kural ihlalinde sesli uyarı: küçüğe nazik, büyüğe adıyla; üst üste ikinci
+  // uyarıda (7 yaş üstü) kısa siren.
+  Future<void> _voiceWarning() async {
+    if (!_voiceOn || _busy) return;
+    final now = DateTime.now();
+    final since = now.difference(_lastVoiceWarn).inSeconds;
+    if (since < 60) return;
+    _warnStreak = since < 150 ? _warnStreak + 1 : 1;
+    _lastVoiceWarn = now;
+    final c = _child;
+    final n = c == null || c.name.isEmpty ? '' : '${c.name}, ';
+    final age = c?.age;
+    final big = age != null && age >= 7;
+    await _welcome.say(big
+        ? '${n}eşyalara dikkat et. Kuralları konuşmuştuk.'
+        : '${n}eşyalara dikkat edelim, tamam mı?');
+    if (big && _warnStreak >= 2 && _alarmEnabled) {
+      await _player.play(AssetSource('alarm.wav'));
+      await Future.delayed(const Duration(seconds: 4));
+      await _player.stop();
+    }
+  }
+
+  // Çocuk odadayken ~30 sn'de bir yapay zeka kural/tehlike kontrolü + günlük notu
   Future<void> _aiCheck() async {
     if (!_aiOn || !Ai.hasKey || _busy || !_guardOn) return;
     final now = DateTime.now();
     if (now.difference(_lastMotionAt).inSeconds > 40) return;
     final jpg = _snapJpeg;
     if (jpg == null || now.difference(_lastSnap).inSeconds > 15) return;
-    final r = await Ai.ask(_guardPrompt, [jpg]);
+    final c = _child;
+    final who = c == null || c.name.isEmpty
+        ? ''
+        : ' Odadaki çocuğun adı ${c.name}, notta adını kullanabilirsin.';
+    final r = await Ai.ask(_guardPromptFor(who), [jpg]);
     if (r == null) return;
     if (r.toUpperCase().startsWith('UYARI')) {
       final t = r.replaceFirst(RegExp(r'^UYARI:?\s*', caseSensitive: false), '');
       _cloud.sendEventB64('uyarı', t, base64Encode(jpg));
       _cloud.notify('Uyarı: $t');
       if (mounted) setState(() => _events.insert(0, 'Uyarı: $t'));
+      unawaited(_voiceWarning());
+    } else {
+      _warnStreak = 0;
+      if (!_diaryOn) return;
+      var t = r.replaceFirst(RegExp(r'^TAMAM:?\s*', caseSensitive: false), '').trim();
+      final low = t.toLowerCase();
+      if (t.isEmpty || low.contains('kimse')) return; // boş oda not edilmez
+      if (t.length > 200) t = t.substring(0, 200);
+      if (t == _lastDiary) return;
+      _lastDiary = t;
+      _cloud.sendEvent('günlük', t);
     }
   }
 
@@ -551,12 +725,15 @@ class _CameraScreenState extends State<CameraScreen> {
               shots.add(f.path);
             } catch (_) {}
           });
+          _childRec = r;
+          _childAt = DateTime.now();
           final best = await Faces.pickBest(shots);
           final text = '${r.summary}  •  ${best.faces} yüz görüldü';
           if (mounted) setState(() => _events.insert(0, text));
           await _cloud.sendEvent('karşılama', text, photoPath: best.path);
           _cloud.notify('Karşılama tamamlandı, ayrıntı panelde.');
           await _welcome.offerStory(r);
+          if (_aiOn && Ai.hasKey) await _welcome.activityMenu(r);
         }
       } else {
         final text = 'Hareket algılandı (skor ${score.toStringAsFixed(1)})';
@@ -748,6 +925,7 @@ class _CameraScreenState extends State<CameraScreen> {
     _cmdSub?.stop();
     _beatTimer?.cancel();
     _guardTimer?.cancel();
+    _closeClients();
     _server?.close(force: true);
     _noiseSub?.cancel();
     _controller?.dispose();
@@ -870,6 +1048,18 @@ class _CameraScreenState extends State<CameraScreen> {
                             : 'Yapay zeka kapalı (anahtar yok)'),
                         value: _aiOn && Ai.hasKey,
                         onChanged: Ai.hasKey ? (v) => setState(() => _aiOn = v) : null,
+                      ),
+                      SwitchListTile(
+                        dense: true,
+                        title: const Text('Sesli uyarı (kural ihlalinde)'),
+                        value: _voiceOn,
+                        onChanged: (v) => setState(() => _voiceOn = v),
+                      ),
+                      SwitchListTile(
+                        dense: true,
+                        title: const Text('Çocuk günlüğü (yapay zeka notları)'),
+                        value: _diaryOn,
+                        onChanged: (v) => setState(() => _diaryOn = v),
                       ),
                       ListTile(
                         dense: true,
