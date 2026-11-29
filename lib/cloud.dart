@@ -20,6 +20,9 @@ String _asciiJson(Object o) {
   return b.toString();
 }
 
+/// Son ntfy hatası (ör. 429 = günlük mesaj kotası doldu). Panelde gösterilir.
+String? ntfyError;
+
 int _nowSec() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
 /// ntfy.sh konusunu canlı dinler (kopunca kendini yeniden bağlar).
@@ -51,7 +54,10 @@ class NtfyStream {
         final req = http.Request(
             'GET', Uri.https('ntfy.sh', '/$topic/json', {'since': '$_since'}));
         final res = await c.send(req);
-        if (res.statusCode == 200) {
+        if (res.statusCode != 200) {
+          ntfyError = 'ntfy ${res.statusCode}';
+        } else {
+          ntfyError = null;
           final lines = res.stream
               .transform(utf8.decoder)
               .transform(const LineSplitter())
@@ -126,13 +132,14 @@ class Cloud {
     final uri = Uri.https('ntfy.sh', '/$ntfyTopic$suffix');
     final msg = _asciiJson(meta);
     try {
-      if (photo == null) {
-        await http.post(uri, body: msg);
-      } else {
-        await http.put(uri,
-            headers: {'X-Message': msg, 'Filename': 'kare.jpg'}, body: photo);
-      }
-    } catch (_) {}
+      final res = photo == null
+          ? await http.post(uri, body: msg)
+          : await http.put(uri,
+              headers: {'X-Message': msg, 'Filename': 'kare.jpg'}, body: photo);
+      ntfyError = res.statusCode == 200 ? null : 'ntfy ${res.statusCode}';
+    } catch (_) {
+      ntfyError = 'internet yok';
+    }
   }
 
   Future<void> sendEvent(String type, String text, {String? photoPath}) async {

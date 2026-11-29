@@ -220,7 +220,7 @@ class _CameraScreenState extends State<CameraScreen> {
     _cmdSub = _cloud.listenCommands(_onCommand);
     _cloud.sendEvent('nabiz', 'ok');
     _beatTimer = Timer.periodic(
-        const Duration(seconds: 30), (_) => _cloud.sendEvent('nabiz', 'ok'));
+        const Duration(minutes: 10), (_) => _cloud.sendEvent('nabiz', 'ok'));
     _guardTimer =
         Timer.periodic(const Duration(seconds: 30), (_) => _aiCheck());
     _init();
@@ -251,6 +251,10 @@ class _CameraScreenState extends State<CameraScreen> {
   // Panelden gelen komutlar
   void _onCommand(String type, String text) {
     switch (type) {
+      case 'ping': // panel açıldı: hemen "buradayım" de ve yerel adresi tekrar yolla
+        _cloud.sendEvent('nabiz', 'ok');
+        _startLan();
+        break;
       case 'torch':
         _toggleTorch();
         break;

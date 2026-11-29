@@ -50,6 +50,7 @@ class _PanelScreenState extends State<PanelScreen> {
     super.initState();
     // Son ~3 saatin geçmişini yükler, sonra yeni olayları canlı dinler
     _evSub = _cloud.listenEvents(_onEvent, sinceSec: _startSec - 12 * 3600);
+    unawaited(_cloud.sendCommand('ping'));
     _tick = Timer.periodic(const Duration(seconds: 5), (_) {
       if (mounted) setState(() {});
     });
@@ -110,6 +111,7 @@ class _PanelScreenState extends State<PanelScreen> {
   void _toggleLive() {
     setState(() => _live = !_live);
     _cmd(_live ? 'live_on' : 'live_off', label: _live ? 'Canlı izle' : 'Canlı kapat');
+    if (_live) unawaited(_cloud.sendCommand('ping'));
     if (_live) {
       _liveSub = _cloud.listenLive((m) {
         final att = m['attachment'];
@@ -388,7 +390,7 @@ class _PanelScreenState extends State<PanelScreen> {
   @override
   Widget build(BuildContext context) {
     final beatOk =
-        _lastBeat != null && DateTime.now().difference(_lastBeat!).inSeconds < 75;
+        _lastBeat != null && DateTime.now().difference(_lastBeat!).inMinutes < 12;
     return Scaffold(
       appBar: AppBar(
         title: Text('Panel  •  ${widget.room}', style: const TextStyle(fontSize: 16)),
@@ -398,7 +400,7 @@ class _PanelScreenState extends State<PanelScreen> {
             child: Row(children: [
               Icon(Icons.circle, size: 12, color: beatOk ? Colors.green : Colors.red),
               const SizedBox(width: 4),
-              Text(beatOk ? 'Kamera bağlı' : 'Kamera yok',
+              Text(ntfyError != null ? 'Bağlantı: $ntfyError' : (beatOk ? 'Kamera bağlı' : 'Kamera yok'),
                   style: const TextStyle(fontSize: 12)),
             ]),
           ),
