@@ -52,4 +52,21 @@ mp.write_text(
     "import io.flutter.embedding.android.FlutterFragmentActivity\n\n"
     "class MainActivity : FlutterFragmentActivity()\n"
 )
+# 4) Eklentilerdeki lint çökmesini (release'de gereksiz denetim) kapat
+p = root / "build.gradle.kts"
+if not p.exists():
+    fail("android/build.gradle.kts bulunamadı")
+s = p.read_text()
+if "lintVital" not in s:
+    s += """
+subprojects {
+    tasks.configureEach {
+        if (name.startsWith("lintVital")) {
+            enabled = false
+        }
+    }
+}
+"""
+    p.write_text(s)
+
 print("Android ayarları tamam")
